@@ -33,8 +33,13 @@ if (UNIX)
     set(HAVE_UNIX 1)
 endif ()
 
+set(ZMQ_DEFAULT OFF)
 if (ZMQ_FOUND AND JSON_GLIB_FOUND)
-    option(WITH_ZMQ_NETWORKING "Enable sending data over network with zmq" ON)
+    set(ZMQ_DEFAULT ON)
+endif ()
+option(WITH_ZMQ_NETWORKING "Enable sending data over network with zmq" ${ZMQ_DEFAULT})
+if (WITH_ZMQ_NETWORKING AND NOT (ZMQ_FOUND AND JSON_GLIB_FOUND))
+    message(FATAL_ERROR "WITH_ZMQ_NETWORKING requires libzmq and json-glib-1.0")
 endif ()
 
 configure_file(
@@ -56,7 +61,7 @@ link_directories(
     ${JSON_GLIB_LIBRARY_DIRS})
 
 # uca-net client camera
-add_library(ucanet SHARED uca-net-camera.c)
+add_library(ucanet SHARED uca-net-camera.c uca-net-property.c)
 
 target_link_libraries(ucanet
     ${UCA_LIBRARIES}
@@ -67,14 +72,22 @@ install(TARGETS ucanet
         RUNTIME DESTINATION ${LIBUCA_PLUGINDIR})
 
 # uca-net server
-add_executable(ucad ucad.c)
+add_executable(ucad ucad.c uca-net-property.c)
 
 target_link_libraries(ucad
     ${UCA_LIBRARIES}
-    ${GIO_LIBRARIES}
-    ${ZMQ_LIBRARIES}
-    ${JSON_GLIB_LIBRARIES})
+    ${GIO_LIBRARIES})
+if (WITH_ZMQ_NETWORKING)
+    target_link_libraries(ucad ${ZMQ_LIBRARIES} ${JSON_GLIB_LIBRARIES})
+endif ()
 
 install(TARGETS ucad
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT executables)
+
+include(CTest)
+if (BUILD_TESTING)
+    add_executable(test-property tests/test-property.c uca-net-property.c)
+    target_link_libraries(test-property ${GIO_LIBRARIES})
+    add_test(NAME property-protocol COMMAND test-property)
+endif ()

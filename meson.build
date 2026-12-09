@@ -20,14 +20,20 @@ configure_file(
 )
 
 shared_library('ucanet',
-    sources: ['uca-net-camera.c'],
+    sources: ['uca-net-camera.c', 'uca-net-property.c'],
     dependencies: [uca_dep, gio_dep],
     install: true,
     install_dir: plugindir,
 )
 
 executable('ucad',
-    sources: ['ucad.c'],
+    sources: ['ucad.c', 'uca-net-property.c'],
     dependencies: [uca_dep, gio_dep, json_dep, zmq_dep],
     install: true,
 )
+
+property_test = executable('test-property',
+    sources: ['tests/test-property.c', 'uca-net-property.c'],
+    dependencies: gio_dep,
+)
+test('property-protocol', property_test)

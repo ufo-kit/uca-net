@@ -5,6 +5,7 @@
 
 #define UCA_NET_MAX_ENUM_LENGTH         32
 #define UCA_NET_MAX_ENUM_NAME_LENGTH    128
+#define UCA_NET_MAX_PROPERTY_BYTES      (16u * 1024u * 1024u) /* Includes the terminating NUL. */
 
 typedef enum {
     UCA_NET_MESSAGE_INVALID = 0,
@@ -23,6 +24,7 @@ typedef enum {
     UCA_NET_MESSAGE_ZMQ_REMOVE_ENDPOINT,
     UCA_NET_MESSAGE_ZMQ_REMOVE_ALL_ENDPOINTS,
     UCA_NET_MESSAGE_WRITE,
+    UCA_NET_MESSAGE_GET_PROPERTY_LONG,
 } UcaNetMessageType;
 
 typedef struct {
@@ -48,8 +50,19 @@ typedef struct {
 
 typedef struct {
     UcaNetMessageType type;
+    gchar property_value[128];
+} UcaNetMessageGetPropertyReply;
+
+/* Original large-property-request ABI, used only with legacy native peers. */
+typedef struct {
+    UcaNetMessageType type;
     gsize size;
-} UcaNetMessageGetPropertyReply; // Actual data sent similar to grab request
+} UcaNetMessageNativePropertyReply;
+
+typedef struct {
+    guint32 type;       /* Same native request ID as the existing protocol. */
+    guint32 size_be;    /* Payload length in network byte order. */
+} UcaNetMessageLongPropertyReply;
 
 typedef struct {
     UcaNetMessageType type;
@@ -132,5 +145,26 @@ typedef struct {
 } UcaNetMessageProperty;
 
 #undef NUMERIC_STRUCT
+
+gchar *uca_net_read_property_text (GInputStream *input, UcaNetMessageType type, gboolean legacy_native,
+                                   GError **error);
+gboolean uca_net_write_property_text (GOutputStream *output, UcaNetMessageType type, gboolean legacy_native,
+                                      const gchar *text, GError **error);
+
+static inline gboolean
+uca_net_read_exact (GInputStream *input, gpointer data, gsize size, GError **error)
+{
+    gsize received;
+
+    if (!g_input_stream_read_all (input, data, size, &received, NULL, error))
+        return FALSE;
+    if (received != size) {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT,
+                     "Incomplete message: received %" G_GSIZE_FORMAT
+                     " of %" G_GSIZE_FORMAT " bytes", received, size);
+        return FALSE;
+    }
+    return TRUE;
+}
 
 #endif

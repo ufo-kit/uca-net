@@ -143,7 +143,8 @@ uca_net_camera_start_recording (UcaCamera *camera,
     g_return_if_fail (UCA_IS_NET_CAMERA (camera));
 
     priv = UCA_NET_CAMERA_GET_PRIVATE (camera);
-    uca_net_camera_determine_size (camera);
+    if (!priv->size)
+        uca_net_camera_determine_size (camera);
     request_call (priv, UCA_NET_MESSAGE_START_RECORDING, error);
 }
 
@@ -349,58 +350,24 @@ uca_net_camera_set_property (GObject *object,
 static gboolean
 request_get_property (GSocketConnection *connection, const gchar *name, GValue *value, GError **error)
 {
-    UcaNetMessageGetPropertyRequest request;
-    UcaNetMessageGetPropertyReply reply;
-    GInputStream *input;
-    GOutputStream *output;
+    const gchar *legacy = g_getenv ("UCA_NET_LEGACY_PROPERTIES");
+    gboolean legacy_native = g_strcmp0 (legacy, "native") == 0;
+    UcaNetMessageGetPropertyRequest request = { .type = UCA_NET_MESSAGE_GET_PROPERTY_LONG };
+    GInputStream *input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
+    GOutputStream *output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
 
-    input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
-    output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
-
-    if (g_input_stream_has_pending (input))
-        g_input_stream_clear_pending (input);
-
-    /* request */
-    request.type = UCA_NET_MESSAGE_GET_PROPERTY;
-    strncpy (request.property_name, name, sizeof (request.property_name));
-
+    if (legacy_native || g_strcmp0 (legacy, "fixed") == 0)
+        request.type = UCA_NET_MESSAGE_GET_PROPERTY;
+    if (g_strlcpy (request.property_name, name, sizeof (request.property_name)) >= sizeof (request.property_name)) {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Property name is too long");
+        return FALSE;
+    }
     if (!g_output_stream_write_all (output, &request, sizeof (request), NULL, NULL, error))
         return FALSE;
 
-    // First receive size of the reply
-    if (!g_input_stream_read_all (input, &reply, sizeof (reply), NULL, NULL, error))
+    gchar *buffer = uca_net_read_property_text (input, request.type, legacy_native, error);
+    if (buffer == NULL)
         return FALSE;
-
-    // Then receive the actual data
-    if (reply.size <= 0) {
-        g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid size of %d", reply.size);
-        return FALSE;
-    }
-
-    gchar *buffer = g_malloc0 (reply.size);
-    if (buffer == NULL) {
-        g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "Could not allocate buffer of size %d", reply.size);
-        return FALSE;
-    }
-    gsize bytes_left = reply.size;
-
-    while (bytes_left > 0) {
-        gssize read;
-
-        read = g_input_stream_read (input, &buffer[reply.size - bytes_left], bytes_left, NULL, error);
-
-        if (read < 0) {
-            g_free (buffer);
-            return FALSE;
-        }
-
-        bytes_left -= read;
-    }
-
-    if (reply.type != request.type) {
-        g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid reply type %d", reply.type);
-        return FALSE;
-    }
 
     if (g_type_is_a (G_VALUE_TYPE (value), G_TYPE_ENUM)) {
         g_value_set_enum (value, atoi (buffer));
@@ -414,13 +381,13 @@ request_get_property (GSocketConnection *connection, const gchar *name, GValue *
                 g_value_set_int (value, atol (buffer));
                 break;
             case G_TYPE_INT64:
-                g_value_set_int (value, atol (buffer));
+                g_value_set_int64 (value, g_ascii_strtoll (buffer, NULL, 10));
                 break;
             case G_TYPE_UINT:
                 g_value_set_uint (value, atol (buffer));
                 break;
             case G_TYPE_UINT64:
-                g_value_set_uint (value, atol (buffer));
+                g_value_set_uint64 (value, g_ascii_strtoull (buffer, NULL, 10));
                 break;
             case G_TYPE_FLOAT:
                 g_value_set_float (value, atof (buffer));
@@ -432,13 +399,14 @@ request_get_property (GSocketConnection *connection, const gchar *name, GValue *
                 g_value_set_boolean (value, g_strcmp0 (buffer, "TRUE") == 0);
                 break;
             case G_TYPE_STRING:
-                g_value_set_string (value, buffer);
-                break;
+                g_value_take_string (value, buffer);
+                return TRUE;
             default:
                 g_warning ("Unsupported property type %s", G_VALUE_TYPE_NAME (value));
         }
     }
 
+    g_free (buffer);
     return TRUE;
 }
 
@@ -470,15 +438,16 @@ uca_net_camera_get_property (GObject *object,
         return;
     }
 
-    /* handle remote props */
-    connection = connect_socket (priv, &error);
-    g_return_if_fail (connection != NULL);
     name = g_param_spec_get_name (pspec);
-
-    if (!request_get_property (connection, name, value, &error))
-        g_warning ("Could not get property: %s", error->message);
-
-    g_object_unref (connection);
+    connection = connect_socket (priv, &error);
+    if (connection != NULL) {
+        request_get_property (connection, name, value, &error);
+        g_object_unref (connection);
+    }
+    if (error != NULL) {
+        g_warning ("Could not get property %s: %s", name, error->message);
+        g_error_free (error);
+    }
 }
 
 static void
@@ -602,10 +571,8 @@ read_property_reply (GObject *object, GInputStream *input, guint index, GError *
     UcaNetMessageProperty property;
     GParamSpec *pspec;
 
-    if (!g_input_stream_read_all (input, &property, sizeof (property), NULL, NULL, error)) {
-        g_warning ("Could not read all property data");
+    if (!uca_net_read_exact (input, &property, sizeof (property), error))
         return;
-    }
 
     if (!property.valid) {
         g_warning ("Cannot install unserialized property `%s'", property.name);
@@ -623,12 +590,14 @@ read_get_properties_reply (GObject *object, GInputStream *input, GError **error)
 {
     UcaNetMessageGetPropertiesReply reply;
 
-    if (g_input_stream_read_all (input, &reply, sizeof (reply), NULL, NULL, error)) {
-        g_warn_if_fail (reply.type == UCA_NET_MESSAGE_GET_PROPERTIES);
-
-        for (guint i = 0; i < reply.num_properties; i++)
-            read_property_reply (object, input, i, error);
+    if (!uca_net_read_exact (input, &reply, sizeof (reply), error))
+        return;
+    if (reply.type != UCA_NET_MESSAGE_GET_PROPERTIES) {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid property list reply");
+        return;
     }
+    for (guint i = 0; i < reply.num_properties && *error == NULL; i++)
+        read_property_reply (object, input, i, error);
 }
 
 static void

@@ -24,8 +24,6 @@
 #include "uca-net-protocol.h"
 #include "config.h"
 
-#define WITH_ZMQ_NETWORKING
-
 #ifdef HAVE_UNIX
 #include <glib-unix.h>
 #endif
@@ -124,20 +122,13 @@ uca_option_context_new (UcaPluginManager *manager)
     return context;
 }
 
-static void
-send_reply (GSocketConnection *connection, gpointer data, gsize size, GError **error)
+static gboolean
+send_reply (GSocketConnection *connection, gconstpointer data, gsize size, GError **error)
 {
-    GOutputStream *output;
+    GOutputStream *output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
 
-    output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
-
-    gsize bytes_written;
-    if (!g_output_stream_write_all (output, data, size, &bytes_written, NULL, error))
-        return;
-    if (bytes_written != size)
-        g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not write all data");
-    if (!g_output_stream_flush (output, NULL, error))
-        return;
+    return g_output_stream_write_all (output, data, size, NULL, NULL, error)
+        && g_output_stream_flush (output, NULL, error);
 }
 
 static void
@@ -205,10 +196,12 @@ serialize_param_spec (GParamSpec *pspec, UcaNetMessageProperty *prop)
         case G_TYPE_BOOLEAN:
             prop->spec.gboolean.default_value = ((GParamSpecBoolean *) pspec)->default_value;
             break;
-        case G_TYPE_STRING:
-            strncpy (prop->spec.gstring.default_value, ((GParamSpecString *) pspec)->default_value,
-                     sizeof (prop->spec.gstring.default_value));
+        case G_TYPE_STRING: {
+            const gchar *value = G_PARAM_SPEC_STRING (pspec)->default_value;
+            g_strlcpy (prop->spec.gstring.default_value, value != NULL ? value : "",
+                       sizeof (prop->spec.gstring.default_value));
             break;
+        }
         CASE_NUMERIC (G_TYPE_INT, gint, GParamSpecInt)
             break;
         CASE_NUMERIC (G_TYPE_INT64, gint64, GParamSpecInt64)
@@ -230,6 +223,7 @@ serialize_param_spec (GParamSpec *pspec, UcaNetMessageProperty *prop)
 #undef CASE_NUMERIC
 }
 
+#ifdef WITH_ZMQ_NETWORKING
 /**
  * Create header, if buffer is NULL then create a special header signalling
  * end-of-stream, otherwise make the standard header to be sent along with the
@@ -345,7 +339,6 @@ udad_zmq_wait_for_all (void)
     return zmq_retval_all;
 }
 
-#ifdef WITH_ZMQ_NETWORKING
 static gboolean
 ucad_zmq_node_init (UcadZmqNode *node, UcaNetMessageAddZmqEndpointRequest *request, gpointer context, GError **error)
 {
@@ -463,13 +456,12 @@ handle_get_properties_request (GSocketConnection *connection, UcaCamera *camera,
     pspecs = g_object_class_list_properties (G_OBJECT_GET_CLASS (camera), &num_properties);
     reply.num_properties = num_properties - N_BASE_PROPERTIES + 1;
 
-    send_reply (connection, &reply, sizeof (reply), error);
-
-    for (guint i = N_BASE_PROPERTIES - 1; i < num_properties; i++) {
-        UcaNetMessageProperty property;
+    gboolean sent = send_reply (connection, &reply, sizeof (reply), error);
+    for (guint i = N_BASE_PROPERTIES - 1; sent && i < num_properties; i++) {
+        UcaNetMessageProperty property = { 0 };
 
         serialize_param_spec (pspecs[i], &property);
-        send_reply (connection, &property, sizeof (property), error);
+        sent = send_reply (connection, &property, sizeof (property), error);
     }
 
     g_free (pspecs);
@@ -478,49 +470,36 @@ handle_get_properties_request (GSocketConnection *connection, UcaCamera *camera,
 static void
 handle_get_property_request (GSocketConnection *connection, UcaCamera *camera, gpointer message, GError **error)
 {
-    UcaNetMessageGetPropertyRequest *request;
-    UcaNetMessageGetPropertyReply reply;
+    UcaNetMessageGetPropertyRequest *request = message;
     GParamSpec *pspec;
-    GValue prop_value = {0};
-    GValue str_value = {0};
+    GValue prop_value = G_VALUE_INIT;
+    GValue str_value = G_VALUE_INIT;
 
-    request = (UcaNetMessageGetPropertyRequest *) message;
-    pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (camera), request->property_name);
-
-    if (pspec == NULL)
+    if (memchr (request->property_name, '\0', sizeof (request->property_name)) == NULL) {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Unterminated property name");
         return;
+    }
+    pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (camera), request->property_name);
+    if (pspec == NULL) {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown property %s", request->property_name);
+        return;
+    }
 
     g_value_init (&prop_value, g_type_is_a (pspec->value_type, G_TYPE_ENUM) ? G_TYPE_INT : pspec->value_type);
     g_object_get_property (G_OBJECT (camera), request->property_name, &prop_value);
-
-
     g_value_init (&str_value, G_TYPE_STRING);
-    g_value_transform (&prop_value, &str_value);
-
-    const gchar *str = g_value_get_string (&str_value);
-
-    reply.type = request->type;
-    reply.size = strlen (str) + 1; // +1 for the null terminator
-    // Send the property name and size
-    send_reply (connection, &reply, sizeof (reply), error);
-    g_debug  ("Getting `%s'= `%s'\n", request->property_name, str);
-
-    // Send the actual property value
-    GError *stream_error = NULL;
-    GOutputStream *output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
-    gsize bytes_written = 0;
-    while (bytes_written < reply.size) {
-        gssize written = g_output_stream_write (output, &str[bytes_written], reply.size - bytes_written, NULL, &stream_error);
-
-        if (written < 0){
-            break;
-        }
-        if (written == 0){
-            break;
-        }
-        bytes_written += written;
+    if (g_value_transform (&prop_value, &str_value)) {
+        const gchar *text = g_value_get_string (&str_value);
+        GOutputStream *output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
+        gboolean native = g_strcmp0 (g_getenv ("UCA_NET_LEGACY_PROPERTIES"), "native") == 0;
+        if (uca_net_write_property_text (output, request->type, native, text, error))
+            g_output_stream_flush (output, NULL, error);
+    }
+    else {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cannot serialize property %s", request->property_name);
     }
     g_value_unset (&str_value);
+    g_value_unset (&prop_value);
 }
 
 static void
@@ -644,7 +623,7 @@ handle_push_request (GSocketConnection *connection, UcaCamera *camera, gpointer 
     guint num_endpoints = g_hash_table_size (zmq_endpoints);
     UcadZmqNode *node;
     gint64 i;
-    gboolean send_poison_pill;
+    gboolean send_poison_pill = FALSE;
     UcadZmqPayload *payload;
     GHashTableIter iter;
     GThreadPool *pool = g_thread_pool_new (
@@ -747,11 +726,6 @@ handle_push_request (GSocketConnection *connection, UcaCamera *camera, gpointer 
         }
     }
 
-#else
-    g_set_error (&error, UCAD_ERROR, UCAD_ERROR_ZMQ_NOT_AVAILABLE,
-                 "Sending over network unavailable due to missing zmq prerequisites");
-#endif
-
 send_error_reply:
     g_debug ("Pushed %lu frames, poison pill: %d", num_sent, send_poison_pill);
     if (send_poison_pill) {
@@ -760,6 +734,10 @@ send_error_reply:
     g_thread_pool_free (pool, FALSE, TRUE);
     g_free (payload->buffer);
     g_free (payload);
+#else
+    g_set_error (&error, UCAD_ERROR, UCAD_ERROR_ZMQ_NOT_AVAILABLE,
+                 "Sending over network unavailable due to missing zmq prerequisites");
+#endif
     prepare_error_reply (error, &reply.error);
     send_reply (connection, &reply, sizeof (reply), stream_error);
 }
@@ -776,6 +754,7 @@ handle_stop_push_request (GSocketConnection *connection, UcaCamera *camera, gpoi
 static void
 handle_zmq_add_endpoint_request (GSocketConnection *connection, UcaCamera *camera, gpointer message, GError **stream_error)
 {
+#ifdef WITH_ZMQ_NETWORKING
     UcaNetMessageAddZmqEndpointRequest *request = (UcaNetMessageAddZmqEndpointRequest *) message;
     UcaNetDefaultReply reply = { .type = UCA_NET_MESSAGE_ZMQ_ADD_ENDPOINT };
     static gpointer context = NULL;
@@ -809,6 +788,12 @@ send_error_reply:
     prepare_error_reply (error, &reply.error);
     send_reply (connection, &reply, sizeof (reply), stream_error);
     g_debug ("Current number of endpoints: %d", g_hash_table_size (zmq_endpoints));
+#else
+    UcaNetDefaultReply reply = { .type = UCA_NET_MESSAGE_ZMQ_ADD_ENDPOINT };
+    prepare_error_reply (g_error_new_literal (UCAD_ERROR, UCAD_ERROR_ZMQ_NOT_AVAILABLE,
+                                              "ZeroMQ support is disabled"), &reply.error);
+    send_reply (connection, &reply, sizeof (reply), stream_error);
+#endif
 }
 
 static void
@@ -892,6 +877,7 @@ run_callback (GSocketService *service, GSocketConnection *connection, GObject *s
     HandlerTable table[] = {
         { UCA_NET_MESSAGE_GET_PROPERTIES,   handle_get_properties_request },
         { UCA_NET_MESSAGE_GET_PROPERTY,     handle_get_property_request },
+        { UCA_NET_MESSAGE_GET_PROPERTY_LONG, handle_get_property_request },
         { UCA_NET_MESSAGE_SET_PROPERTY,     handle_set_property_request },
         { UCA_NET_MESSAGE_START_RECORDING,  handle_start_recording_request },
         { UCA_NET_MESSAGE_STOP_RECORDING,   handle_stop_recording_request },
@@ -914,9 +900,17 @@ run_callback (GSocketService *service, GSocketConnection *connection, GObject *s
     buffer = g_malloc0 (4096);
     input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
 
-    g_input_stream_read (input, buffer, 4096, NULL, &error);
-
+    gssize received = g_input_stream_read (input, buffer, 4096, NULL, &error);
     message = (UcaNetMessageDefault *) buffer;
+    if (received > 0 && (gsize) received < sizeof (*message)) {
+        if (uca_net_read_exact (input, buffer + received, sizeof (*message) - received, &error))
+            received = sizeof (*message);
+    }
+    if (received > 0 && error == NULL &&
+        (message->type == UCA_NET_MESSAGE_GET_PROPERTY || message->type == UCA_NET_MESSAGE_GET_PROPERTY_LONG) &&
+        (gsize) received < sizeof (UcaNetMessageGetPropertyRequest)) {
+        uca_net_read_exact (input, buffer + received, sizeof (UcaNetMessageGetPropertyRequest) - received, &error);
+    }
 
 #if (GLIB_CHECK_VERSION (2, 36, 0))
     if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_BROKEN_PIPE)) {
@@ -927,7 +921,7 @@ run_callback (GSocketService *service, GSocketConnection *connection, GObject *s
         error = NULL;
     }
     else {
-        for (guint i = 0; table[i].type != UCA_NET_MESSAGE_INVALID; i++) {
+        for (guint i = 0; error == NULL && table[i].type != UCA_NET_MESSAGE_INVALID; i++) {
             if (table[i].type == message->type) {
                 /* We allow only one request at a time by using a lock. The only
                  * exception is the request to stop the stream which must be

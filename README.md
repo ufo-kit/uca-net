@@ -34,3 +34,25 @@ with camera.recording():
 
 Besides using the `host` property one can also set the `UCA_NET_HOST`
 environment variable to set the host and port of the remote `ucad` service.
+
+### Reading long property values
+
+Build both `ucad` on the camera host and the `net` plugin on the client from
+this branch to read text properties up to 16 MiB including the terminating
+NUL. The client requests a length-prefixed reply over TCP. Image streaming
+uses ZeroMQ independently. Install the libzmq and JSON-GLib development
+packages before building to enable streaming.
+
+Leave `UCA_NET_LEGACY_PROPERTIES` unset for an updated pair. When upgrading
+one side at a time, set it in the environment of the process indicated below.
+The two older implementations use the same request ID for different formats.
+
+| Older peer | Setting on the updated side |
+|---|---|
+| Upstream client with a 128-byte reply field | The updated daemon serves this format by default. |
+| Client from the original `large-property-request` branch | Start the updated daemon with `UCA_NET_LEGACY_PROPERTIES=native`. |
+| Upstream daemon with a 128-byte reply field | Start the updated client with `UCA_NET_LEGACY_PROPERTIES=fixed`. |
+| Daemon from the original `large-property-request` branch | Start the updated client with `UCA_NET_LEGACY_PROPERTIES=native`. |
+
+An updated daemon accepts the new request in every mode. Property writes
+and property descriptions still use their existing fixed-size fields.
